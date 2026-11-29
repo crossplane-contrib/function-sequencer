@@ -281,14 +281,17 @@ func (f *Function) generateObservedUsages(
 			return errors.Wrapf(err, "cannot compile regex %s", sequence[i-1])
 		}
 		for c, o := range observedComposed {
-			if !rRegex.MatchString(string(c)) || isUsage(o, usageVersion) {
+			// A Usage references both resources by name, so skip observed
+			// resources without one (e.g. in crossplane render input) rather
+			// than generate a Usage with an empty resourceRef.name.
+			if !rRegex.MatchString(string(c)) || isUsage(o, usageVersion) || o.Resource.GetName() == "" {
 				continue
 			}
 			for k := range desiredComposed {
 				if !ofRegex.MatchString(string(k)) {
 					continue
 				}
-				if obs, ok := observedComposed[k]; ok {
+				if obs, ok := observedComposed[k]; ok && obs.Resource.GetName() != "" {
 					f.log.Debug("Generate Usage for observed resource", "of:", k, "by:", c)
 					usage := GenerateUsage(&obs.Resource.Unstructured, &o.Resource.Unstructured, replayDeletion, usageVersion)
 					usageComposed := composed.New()
