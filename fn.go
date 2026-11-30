@@ -281,17 +281,24 @@ func (f *Function) generateObservedUsages(
 			return errors.Wrapf(err, "cannot compile regex %s", sequence[i-1])
 		}
 		for c, o := range observedComposed {
-			// A Usage references both resources by name, so skip observed
-			// resources without one (e.g. in crossplane render input) rather
-			// than generate a Usage with an empty resourceRef.name.
-			if !rRegex.MatchString(string(c)) || isUsage(o, usageVersion) || o.Resource.GetName() == "" {
+			if !rRegex.MatchString(string(c)) || isUsage(o, usageVersion) {
 				continue
 			}
 			for k := range desiredComposed {
 				if !ofRegex.MatchString(string(k)) {
 					continue
 				}
-				if obs, ok := observedComposed[k]; ok && obs.Resource.GetName() != "" {
+				if obs, ok := observedComposed[k]; ok {
+					// A Usage references both resources by name. An observed
+					// resource without one can't exist in a live cluster, so
+					// fail instead of generating a Usage with an empty
+					// resourceRef.name (this mostly shows up with crossplane
+					// render input that leaves metadata.name out).
+					for _, n := range []resource.Name{k, c} {
+						if observedComposed[n].Resource.GetName() == "" {
+							return errors.Errorf("observed resource %q has no metadata.name, which is required to generate a Usage for it", n)
+						}
+					}
 					f.log.Debug("Generate Usage for observed resource", "of:", k, "by:", c)
 					usage := GenerateUsage(&obs.Resource.Unstructured, &o.Resource.Unstructured, replayDeletion, usageVersion)
 					usageComposed := composed.New()

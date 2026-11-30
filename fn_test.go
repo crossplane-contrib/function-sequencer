@@ -1789,8 +1789,8 @@ func TestRunFunction(t *testing.T) {
 				},
 			},
 		},
-		"ObservedOfWithoutNameNoUsage": {
-			reason: "The function should not create a Usage when the observed resource being used has no name, since its resourceRef.name would be empty",
+		"ObservedOfWithoutNameFatal": {
+			reason: "The function should return a fatal error when the observed resource being used has no name, since a Usage can't reference it",
 			args: args{
 				req: &v1.RunFunctionRequest{
 					Input: resource.MustStructObject(&v1beta1.Input{
@@ -1839,8 +1839,14 @@ func TestRunFunction(t *testing.T) {
 			},
 			want: want{
 				rsp: &v1.RunFunctionResponse{
-					Meta:    &v1.ResponseMeta{Ttl: durationpb.New(response.DefaultTTL)},
-					Results: []*v1.Result{},
+					Meta: &v1.ResponseMeta{Ttl: durationpb.New(response.DefaultTTL)},
+					Results: []*v1.Result{
+						{
+							Severity: v1.Severity_SEVERITY_FATAL,
+							Message:  `cannot generate usages for sequence: observed resource "first" has no metadata.name, which is required to generate a Usage for it`,
+							Target:   &target,
+						},
+					},
 					Desired: &v1.State{
 						Composite: &v1.Resource{
 							Resource: resource.MustStructJSON(xr),
@@ -1857,10 +1863,11 @@ func TestRunFunction(t *testing.T) {
 						},
 					},
 				},
+				err: cmpopts.AnyError,
 			},
 		},
-		"ObservedByWithoutNameNoUsage": {
-			reason: "The function should not create a Usage when the observed using resource has no name, since its resourceRef.name would be empty",
+		"ObservedByWithoutNameFatal": {
+			reason: "The function should return a fatal error when the observed using resource has no name, since a Usage can't reference it",
 			args: args{
 				req: &v1.RunFunctionRequest{
 					Input: resource.MustStructObject(&v1beta1.Input{
@@ -1909,8 +1916,14 @@ func TestRunFunction(t *testing.T) {
 			},
 			want: want{
 				rsp: &v1.RunFunctionResponse{
-					Meta:    &v1.ResponseMeta{Ttl: durationpb.New(response.DefaultTTL)},
-					Results: []*v1.Result{},
+					Meta: &v1.ResponseMeta{Ttl: durationpb.New(response.DefaultTTL)},
+					Results: []*v1.Result{
+						{
+							Severity: v1.Severity_SEVERITY_FATAL,
+							Message:  `cannot generate usages for sequence: observed resource "second" has no metadata.name, which is required to generate a Usage for it`,
+							Target:   &target,
+						},
+					},
 					Desired: &v1.State{
 						Composite: &v1.Resource{
 							Resource: resource.MustStructJSON(xr),
@@ -1927,6 +1940,7 @@ func TestRunFunction(t *testing.T) {
 						},
 					},
 				},
+				err: cmpopts.AnyError,
 			},
 		},
 		"DeletionSequencingBeforeResourceNotObserved": {
