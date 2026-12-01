@@ -289,17 +289,44 @@ func (f *Function) generateObservedUsages(
 					continue
 				}
 				if obs, ok := observedComposed[k]; ok {
-					f.log.Debug("Generate Usage for observed resource", "of:", k, "by:", c)
-					usage := GenerateUsage(&obs.Resource.Unstructured, &o.Resource.Unstructured, replayDeletion, usageVersion)
-					usageComposed := composed.New()
-					if err := convertViaJSON(usageComposed, usage); err != nil {
-						return errors.Wrapf(err, "cannot convert to JSON %s", usage)
+					if err := f.generateObservedUsage(k, obs, c, o, usages, replayDeletion, usageVersion); err != nil {
+						return err
 					}
-					usages[c+"-"+k+"-usage"] = &resource.DesiredComposed{Resource: usageComposed, Ready: resource.ReadyTrue}
 				}
 			}
 		}
 	}
+	return nil
+}
+
+// generateObservedUsage adds a Usage that blocks deletion of the observed
+// resource of while the observed resource by still exists.
+func (f *Function) generateObservedUsage(
+	of resource.Name, ofRes resource.ObservedComposed,
+	by resource.Name, byRes resource.ObservedComposed,
+	usages map[resource.Name]*resource.DesiredComposed,
+	replayDeletion bool,
+	usageVersion v1beta1.UsageVersion,
+) error {
+	// A Usage references both resources by name. An observed resource
+	// without one can't exist in a live cluster, so fail instead of
+	// generating a Usage with an empty resourceRef.name (this mostly shows
+	// up with crossplane render input that leaves metadata.name out).
+	for _, r := range []struct {
+		name resource.Name
+		res  resource.ObservedComposed
+	}{{of, ofRes}, {by, byRes}} {
+		if r.res.Resource.GetName() == "" {
+			return errors.Errorf("observed resource %q has no metadata.name, which is required to generate a Usage for it", r.name)
+		}
+	}
+	f.log.Debug("Generate Usage for observed resource", "of:", of, "by:", by)
+	usage := GenerateUsage(&ofRes.Resource.Unstructured, &byRes.Resource.Unstructured, replayDeletion, usageVersion)
+	usageComposed := composed.New()
+	if err := convertViaJSON(usageComposed, usage); err != nil {
+		return errors.Wrapf(err, "cannot convert to JSON %s", usage)
+	}
+	usages[by+"-"+of+"-usage"] = &resource.DesiredComposed{Resource: usageComposed, Ready: resource.ReadyTrue}
 	return nil
 }
 
