@@ -246,7 +246,7 @@ func (f *Function) RunFunction(_ context.Context, req *v1.RunFunctionRequest) (*
 							}
 							delete(desiredComposed, k)
 							if in.ResetCompositeReadiness {
-								rsp.Desired.Composite.Ready = v1.Ready_READY_FALSE
+								markCompositeNotReady(rsp)
 							}
 						}
 					}
@@ -263,6 +263,18 @@ func (f *Function) RunFunction(_ context.Context, req *v1.RunFunctionRequest) (*
 
 // generateObservedUsages creates Usage/ClusterUsage resources for observed resources in a sequence,
 // ensuring deletion order is preserved.
+// markCompositeNotReady sets the ready flag of the desired composite to false. The desired composite is nil when no
+// earlier function in the pipeline set it, so it is created first.
+func markCompositeNotReady(rsp *v1.RunFunctionResponse) {
+	if rsp.GetDesired() == nil {
+		rsp.Desired = &v1.State{}
+	}
+	if rsp.GetDesired().GetComposite() == nil {
+		rsp.Desired.Composite = &v1.Resource{}
+	}
+	rsp.Desired.Composite.Ready = v1.Ready_READY_FALSE
+}
+
 func (f *Function) generateObservedUsages(
 	sequence []resource.Name,
 	observedComposed map[resource.Name]resource.ObservedComposed,
