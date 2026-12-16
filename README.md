@@ -222,6 +222,21 @@ removing resources from the desired state on deletion.
 Unless another step removes them, the composite resource stays in `Deleting`.
 The same happens if the annotation is switched to `Usage` while a `Pipeline` deletion is running.
 
+#### Resources removed while the composite resource is live
+
+Neither mode reliably orders deletion when an earlier step stops rendering several sequenced resources in the same
+reconcile while the composite resource is live, for example a VPC and its Subnet when a feature is turned off in the
+composite resource's spec (i.e. resources which are conditionally rendered based on a flag).
+
+- In `Pipeline` mode the function can't hold the VPC back, because it can only remove resources from the desired
+  state, not add them. Crossplane deletes both at once.
+- In `Usage` mode the function stops generating the `Usage` once the VPC leaves the desired state, so Crossplane
+  garbage collects it along with the VPC and the Subnet. Crossplane removes the `crossplane.io/composite` label before
+  deleting it, so the `Usage` doesn't wait for the Subnet to be gone and stops protecting the VPC almost straight away.
+
+To remove sequenced resources in order while the composite resource is live, remove them one step at a time:
+stop rendering the Subnet first, and the VPC once the Subnet is gone.
+
 #### How the XR is deleted matters
 
 The propagation policy of the delete request takes precedence over the deletion policy the composite resource
