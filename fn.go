@@ -416,23 +416,24 @@ func sequenceDeletion(
 			continue
 		}
 
-		for i := range len(rule.Sequence) - 1 {
-			existing, err := observedMatching(observed, rule.Sequence[i+1:])
+		res := make([]*regexp.Regexp, len(rule.Sequence))
+		for i, p := range rule.Sequence {
+			re, err := getStrictRegex(string(p))
 			if err != nil {
-				return err
+				return errors.Wrapf(err, "cannot compile regex %s", p)
 			}
+			res[i] = re
+		}
+
+		for i := range len(res) - 1 {
+			existing := observedMatching(observed, res[i+1:])
 			if len(existing) == 0 {
 				continue
 			}
 
-			re, err := getStrictRegex(string(rule.Sequence[i]))
-			if err != nil {
-				return errors.Wrapf(err, "cannot compile regex %s", rule.Sequence[i])
-			}
-
 			kept := false
 			for k := range desired {
-				if _, ok := observed[k]; ok && re.MatchString(string(k)) {
+				if _, ok := observed[k]; ok && res[i].MatchString(string(k)) {
 					keep[k] = true
 					kept = true
 				}
@@ -454,33 +455,21 @@ func sequenceDeletion(
 	return nil
 }
 
-// observedMatching returns the sorted names of observed resources, other than Usages, matching any of the patterns.
-func observedMatching(observed map[resource.Name]resource.ObservedComposed, patterns []resource.Name) ([]resource.Name, error) {
-	res := make([]*regexp.Regexp, 0, len(patterns))
-	for _, p := range patterns {
-		re, err := getStrictRegex(string(p))
-		if err != nil {
-			return nil, errors.Wrapf(err, "cannot compile regex %s", p)
-		}
-		res = append(res, re)
-	}
-
+// observedMatching returns the sorted names of observed resources, other than Usages, matching any of the regexes.
+func observedMatching(observed map[resource.Name]resource.ObservedComposed, res []*regexp.Regexp) []resource.Name {
 	var out []resource.Name
 	for name, o := range observed {
 		// Usages left over from the Usage deletion mode aren't part of any sequence.
 		if isUsage(o, v1beta1.UsageV1) || isUsage(o, v1beta1.UsageV2) {
 			continue
 		}
-		for _, re := range res {
-			if re.MatchString(string(name)) {
-				out = append(out, name)
-				break
-			}
+		if slices.ContainsFunc(res, func(re *regexp.Regexp) bool { return re.MatchString(string(name)) }) {
+			out = append(out, name)
 		}
 	}
 	slices.Sort(out)
 
-	return out, nil
+	return out
 }
 
 func getStrictRegex(pattern string) (*regexp.Regexp, error) {

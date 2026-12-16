@@ -3117,6 +3117,17 @@ func TestPipelineDeletion(t *testing.T) {
 			desired:  []string{"vpc", "subnet", "instance"},
 			want:     want{desired: []string{"instance", "subnet", "vpc"}},
 		},
+		"FallbackToUsages": {
+			reason:   "Without the Pipeline policy recorded on the XR the function warns and generates Usages",
+			xr:       xrNoPolicy,
+			rules:    seq,
+			observed: map[string]string{"vpc": mr, "subnet": mr},
+			desired:  []string{"vpc", "subnet"},
+			want: want{desired: []string{"subnet", "subnet-vpc-usage", "vpc"}, results: []string{
+				`deletion mode is Pipeline but the composite resource recorded deletion policy "", falling back to Usages. ` +
+					`Pipeline deletion needs Crossplane with --enable-function-controlled-deletion and a Composition with deletionPolicy: Pipeline`,
+			}},
+		},
 	}
 
 	for name, tc := range cases {
@@ -3145,20 +3156,6 @@ func TestPipelineDeletion(t *testing.T) {
 			}
 		})
 	}
-
-	t.Run("FallbackToUsages", func(t *testing.T) {
-		req := pipelineDeletionRequest(xrNoPolicy, v1beta1.DeletionModePipeline, seq, map[string]string{"vpc": mr, "subnet": mr}, []string{"vpc", "subnet"})
-		rsp, err := (&Function{log: logging.NewNopLogger()}).RunFunction(context.Background(), req)
-		if err != nil {
-			t.Fatalf("RunFunction(...): unexpected error: %v", err)
-		}
-		if len(rsp.GetResults()) == 0 || rsp.GetResults()[0].GetSeverity() != v1.Severity_SEVERITY_WARNING {
-			t.Errorf("RunFunction(...): want a warning result, got %v", rsp.GetResults())
-		}
-		if _, ok := rsp.GetDesired().GetResources()["subnet-vpc-usage"]; !ok {
-			t.Errorf("RunFunction(...): want a Usage when the XR didn't record the Pipeline policy, got %v", rsp.GetDesired().GetResources())
-		}
-	})
 }
 
 // xrAnnotated adds the deletion mode annotation to an XR's JSON.
