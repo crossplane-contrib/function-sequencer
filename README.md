@@ -152,6 +152,100 @@ those defined by pattern matching.  For example:
 creates a `Usage` resource for every resource that matches `first-subresource-*`, with `by` set to the `second-resource`.
 This ensures that `second-resource` is deleted before any of the `first-resource-*` resources are deleted.
 
+### Pipeline Deletion Mode
+
+Crossplane's function-controlled deletion keeps running the function pipeline while a composite resource is deleted,
+and deletes whatever the pipeline stops desiring. Setting `deletionMode: Pipeline` makes the function use it
+instead of `Usage` resources:
+
+```yaml
+apiVersion: apiextensions.crossplane.io/v1
+kind: Composition
+spec:
+  deletionPolicy: Pipeline
+  pipeline:
+  - step: sequence-creation-and-deletion
+    functionRef:
+      name: function-sequencer
+    input:
+      apiVersion: sequencer.fn.crossplane.io/v1beta1
+      kind: Input
+      enableDeletionSequencing: true
+      deletionMode: Pipeline
+      rules:
+        - sequence:
+          - first
+          - second
+          - third
+```
+
+While the composite resource is deleted, the function keeps a resource in the desired state as long as anything
+after it in a sequence still exists, and removes everything else. With the example above Crossplane deletes `third`,
+waits until it's gone, then deletes `second`, and finally `first`. Resources outside any sequence, or matched only by
+`createOnly` rules, are deleted right away. Rule conditions are ignored, as they are for `Usage` resources.
+
+This mode applies only when all of these hold:
+
+- The function input sets `enableDeletionSequencing: true` and `deletionMode: Pipeline`.
+- Crossplane runs with `--enable-function-controlled-deletion`.
+- The CompositionRevision the composite resource uses has `deletionPolicy: Pipeline`.
+- The composite resource isn't a legacy cluster scoped one (`scope: LegacyCluster`). Those always use `Background`.
+- The function is the last step of the pipeline that removes resources on deletion. Earlier steps can keep
+  returning their resources, the function removes them.
+
+The function checks the Crossplane side of these through the policy the composite resource recorded in
+`status.crossplane.deletionPolicy`.
+Crossplane only writes `Pipeline` there when the conditions above are met.
+
+When it isn't `Pipeline` the function falls back to `Usage` resources and returns a warning. `deletionMode` defaults to `Usage`.
+
+#### Overriding the mode per composite resource
+
+A composite resource can override the input's `deletionMode` with the `sequencer.fn.crossplane.io/deletion-mode`
+annotation, set to `Usage` or `Pipeline`:
+
+```yaml
+apiVersion: example.org/v1
+kind: XNetwork
+metadata:
+  name: my-network
+  annotations:
+    sequencer.fn.crossplane.io/deletion-mode: Pipeline
+```
+
+The override still needs `enableDeletionSequencing: true`, and `Pipeline` still falls back to `Usage` resources when the
+composite resource didn't record the `Pipeline` deletion policy.
+The function ignores any other value and returns a warning, rather than failing, so a typo can't hold up a deletion.
+
+Setting `Usage` on a composite resource whose Composition has `deletionPolicy: Pipeline` means the function stops
+removing resources from the desired state on deletion.
+Unless another step removes them, the composite resource stays in `Deleting`.
+The same happens if the annotation is switched to `Usage` while a `Pipeline` deletion is running.
+
+#### How the XR is deleted matters
+
+The propagation policy of the delete request takes precedence over the deletion policy the composite resource
+recorded. Crossplane checks them in this order:
+
+1. Orphan propagation (`--cascade=orphan`): Crossplane leaves the composed resources alone.
+2. Function-controlled deletion disabled: Kubernetes garbage collection deletes the composed resources.
+3. Foreground propagation (`--cascade=foreground`): Crossplane hands the deletion over to Kubernetes garbage collection,
+   with no ordering, and emits a warning event.
+4. Otherwise, the recorded `deletionPolicy` applies. With `Pipeline` the function pipeline runs.
+
+The pipeline doesn't run in the first three cases, so the function never sees the deletion and can't check for them.
+A plain `kubectl delete` uses background propagation, so the recorded policy applies.
+Composite resources nested in another composite are deleted by Crossplane with background propagation when they recorded the `Foreground` or
+`Pipeline` policy, so their own policy applies too.
+
+Use the Composition's `deletionPolicy` instead of `--cascade=foreground` to get a blocking, ordered deletion.
+Watch out for tools that delete with foreground propagation by default. For example, Argo CD prunes resources and
+deletes Applications with foreground propagation unless you set the `PrunePropagationPolicy=background` sync option and
+use the `resources-finalizer.argocd.argoproj.io/background` finalizer.
+
+If composite resources might still be deleted with foreground propagation, keep `deletionMode: Usage` for them.
+`Usage` resources enforce the order whatever the propagation policy.
+
 ## Delete-Only Mode
 
 By default, sequencing rules enforce ordering for both resource creation and deletion (if `enableDeletionSequencing`).
@@ -274,6 +368,9 @@ size(observed.resources) > 0
 When a condition evaluates to `false`, but resources from the sequence already exist (they were created when the condition was previously `true`),
 deletion ordering is still enforced.
 That is, (`Cluster`)`Usage` resources continue to be generated for observed resources, regardless of the condition.
+With `deletionMode: Pipeline` the function doesn't evaluate conditions while the composite resource is deleted:
+every rule that isn't `createOnly` orders the deletion of the resources that exist. A condition can't turn deletion
+ordering off in either mode; use `createOnly` for that.
 
 This prevents resources from being deleted out of order when a condition changes at runtime (e.g. a flaky condition).
 
