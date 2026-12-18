@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"maps"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -13,6 +14,7 @@ import (
 	"cel.dev/cel-go/cel"
 	"github.com/crossplane/crossplane-runtime/v2/pkg/errors"
 	"github.com/crossplane/crossplane-runtime/v2/pkg/logging"
+	apiextensionsv1 "github.com/crossplane/crossplane/apis/v2/apiextensions/v1"
 	apiextensionsv1beta1 "github.com/crossplane/crossplane/apis/v2/apiextensions/v1beta1"
 	protectionv1beta1 "github.com/crossplane/crossplane/apis/v2/protection/v1beta1"
 	"github.com/crossplane/function-sequencer/input/v1beta1"
@@ -24,6 +26,7 @@ import (
 	"github.com/crossplane/function-sdk-go/request"
 	"github.com/crossplane/function-sdk-go/resource"
 	"github.com/crossplane/function-sdk-go/resource/composed"
+	"github.com/crossplane/function-sdk-go/resource/composite"
 	"github.com/crossplane/function-sdk-go/response"
 )
 
@@ -91,6 +94,8 @@ const (
 	DependencyReason         = "dependency"
 	ProtectionGroupVersion   = protectionv1beta1.Group + "/" + protectionv1beta1.Version
 	ProtectionV1GroupVersion = apiextensionsv1beta1.Group + "/" + apiextensionsv1beta1.Version
+	// DeletionModeAnnotation lets a composite resource override the input's deletionMode.
+	DeletionModeAnnotation = "sequencer.fn.crossplane.io/deletion-mode"
 	// UsageNameSuffix is the suffix applied when generating Usage names.
 	UsageNameSuffix = "dependency"
 	// V1ModeError Error when trying to protect a namespaced resource when in v1 mode.
@@ -130,6 +135,29 @@ func (f *Function) RunFunction(_ context.Context, req *v1.RunFunctionRequest) (*
 		return rsp, nil
 	}
 
+	pipelineDeletion := false
+	if in.EnableDeletionSequencing {
+		oxr, err := request.GetObservedCompositeResource(req)
+		if err != nil {
+			response.Fatal(rsp, errors.Wrap(err, "cannot get observed composite resource"))
+			return rsp, nil
+		}
+
+		if deletionMode(rsp, in.DeletionMode, oxr.Resource) == v1beta1.DeletionModePipeline {
+			pipelineDeletion = recordsPipelineDeletion(rsp, oxr.Resource)
+		}
+
+		if pipelineDeletion && oxr.Resource.GetDeletionTimestamp() != nil {
+			err := sequenceDeletion(rsp, in.Rules, observedComposed, desiredComposed)
+			if err != nil {
+				response.Fatal(rsp, errors.Wrap(err, "cannot sequence deletion"))
+				return rsp, nil
+			}
+			rsp.Desired.Resources = nil
+			return rsp, response.SetDesiredComposedResources(rsp, desiredComposed)
+		}
+	}
+
 	usages := make(map[resource.Name]*resource.DesiredComposed)
 
 	for _, rule := range in.Rules {
@@ -161,7 +189,8 @@ func (f *Function) RunFunction(_ context.Context, req *v1.RunFunctionRequest) (*
 		// Safe to run early: it only touches resources in observedComposed, while the
 		// creation-sequencing loop below only removes not-yet-observed resources from desiredComposed.
 		// CreateOnly rules skip usage generation entirely (they only enforce creation ordering).
-		if in.EnableDeletionSequencing && !rule.CreateOnly {
+		// Pipeline deletion orders deletes through the desired state, so it needs no Usages.
+		if in.EnableDeletionSequencing && !pipelineDeletion && !rule.CreateOnly {
 			if err := f.generateObservedUsages(sequence, observedComposed, desiredComposed, usages, in.ReplayDeletion, in.UsageVersion); err != nil {
 				response.Fatal(rsp, errors.Wrap(err, "cannot generate usages for sequence"))
 				return rsp, err
@@ -328,6 +357,119 @@ func (f *Function) generateObservedUsage(
 	}
 	usages[by+"-"+of+"-usage"] = &resource.DesiredComposed{Resource: usageComposed, Ready: resource.ReadyTrue}
 	return nil
+}
+
+// deletionMode returns the deletion mode the composite resource asks for with the DeletionModeAnnotation,
+// or the input's mode when it has none. An invalid annotation value adds a warning and is ignored,
+// so a typo can't fail the pipeline and hold up a deletion.
+func deletionMode(rsp *v1.RunFunctionResponse, input v1beta1.DeletionMode, xr *composite.Unstructured) v1beta1.DeletionMode {
+	v, ok := xr.GetAnnotations()[DeletionModeAnnotation]
+	if !ok {
+		return input
+	}
+
+	switch m := v1beta1.DeletionMode(v); m {
+	case v1beta1.DeletionModeUsage, v1beta1.DeletionModePipeline:
+		return m
+	}
+
+	response.Warning(rsp, errors.Errorf("ignoring annotation %s: %q isn't %s or %s, using deletionMode %s",
+		DeletionModeAnnotation, v, v1beta1.DeletionModeUsage, v1beta1.DeletionModePipeline, input))
+
+	return input
+}
+
+// recordsPipelineDeletion reports whether the composite resource recorded the Pipeline deletion policy.
+// Crossplane records status.crossplane.deletionPolicy only when it runs with function-controlled deletion
+// enabled, so this also proves the running Crossplane supports it. It adds a warning to the response when the
+// policy isn't Pipeline, because the function then falls back to Usages.
+func recordsPipelineDeletion(rsp *v1.RunFunctionResponse, xr *composite.Unstructured) bool {
+	// A missing field means Crossplane doesn't support, or doesn't enable, function-controlled deletion.
+	policy, _ := xr.GetString("status.crossplane.deletionPolicy")
+	if policy == string(apiextensionsv1.CompositionDeletionPolicyPipeline) {
+		return true
+	}
+
+	response.Warning(rsp, errors.Errorf("deletion mode is %s but the composite resource recorded deletion policy %q, "+
+		"falling back to Usages. Pipeline deletion needs Crossplane with --enable-function-controlled-deletion "+
+		"and a Composition with deletionPolicy: Pipeline", v1beta1.DeletionModePipeline, policy))
+
+	return false
+}
+
+// sequenceDeletion keeps a desired resource while any resource later in one of its sequences still exists,
+// and removes every other resource from the desired state, so Crossplane deletes it.
+// Crossplane keeps a deleted resource in the observed state, with a deletion timestamp, until it's gone,
+// so a resource that is still being deleted keeps blocking the ones before it.
+// Only observed resources are kept: a resource that was never created shouldn't be created while deleting.
+func sequenceDeletion(
+	rsp *v1.RunFunctionResponse,
+	rules []v1beta1.SequencingRule,
+	observed map[resource.Name]resource.ObservedComposed,
+	desired map[resource.Name]*resource.DesiredComposed,
+) error {
+	keep := make(map[resource.Name]bool)
+
+	// CEL conditions are ignored on purpose, as with Usages: deletion order is kept for whatever exists.
+	for _, rule := range rules {
+		if rule.CreateOnly {
+			continue
+		}
+
+		res := make([]*regexp.Regexp, len(rule.Sequence))
+		for i, p := range rule.Sequence {
+			re, err := getStrictRegex(string(p))
+			if err != nil {
+				return errors.Wrapf(err, "cannot compile regex %s", p)
+			}
+			res[i] = re
+		}
+
+		for i := range len(res) - 1 {
+			existing := observedMatching(observed, res[i+1:])
+			if len(existing) == 0 {
+				continue
+			}
+
+			kept := false
+			for k := range desired {
+				if _, ok := observed[k]; ok && res[i].MatchString(string(k)) {
+					keep[k] = true
+					kept = true
+				}
+			}
+
+			if kept {
+				response.Normalf(rsp, "Delaying deletion of resource(s) matching %q because %v still exist",
+					rule.Sequence[i], existing)
+			}
+		}
+	}
+
+	for k := range desired {
+		if !keep[k] {
+			delete(desired, k)
+		}
+	}
+
+	return nil
+}
+
+// observedMatching returns the sorted names of observed resources, other than Usages, matching any of the regexes.
+func observedMatching(observed map[resource.Name]resource.ObservedComposed, res []*regexp.Regexp) []resource.Name {
+	var out []resource.Name
+	for name, o := range observed {
+		// Usages left over from the Usage deletion mode aren't part of any sequence.
+		if isUsage(o, v1beta1.UsageV1) || isUsage(o, v1beta1.UsageV2) {
+			continue
+		}
+		if slices.ContainsFunc(res, func(re *regexp.Regexp) bool { return re.MatchString(string(name)) }) {
+			out = append(out, name)
+		}
+	}
+	slices.Sort(out)
+
+	return out
 }
 
 func getStrictRegex(pattern string) (*regexp.Regexp, error) {
