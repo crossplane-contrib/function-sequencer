@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
 
@@ -2989,4 +2990,195 @@ func TestRunFunctionConditionErrors(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestPipelineDeletion(t *testing.T) {
+	const (
+		xrPipeline  = `{"apiVersion":"example.org/v1","kind":"XR","metadata":{"name":"cool-xr"},"status":{"crossplane":{"deletionPolicy":"Pipeline"}}}`
+		xrDeleting  = `{"apiVersion":"example.org/v1","kind":"XR","metadata":{"name":"cool-xr","deletionTimestamp":"2026-01-01T00:00:00Z"},"status":{"crossplane":{"deletionPolicy":"Pipeline"}}}`
+		xrNoPolicy  = `{"apiVersion":"example.org/v1","kind":"XR","metadata":{"name":"cool-xr","deletionTimestamp":"2026-01-01T00:00:00Z"}}`
+		mr          = `{"apiVersion":"example.org/v1","kind":"MR","metadata":{"name":"cool-mr"}}`
+		mrDeleting  = `{"apiVersion":"example.org/v1","kind":"MR","metadata":{"name":"cool-mr","deletionTimestamp":"2026-01-01T00:00:00Z"}}`
+		usage       = `{"apiVersion":"protection.crossplane.io/v1beta1","kind":"ClusterUsage","metadata":{"name":"u"}}`
+		delayVPC    = `Delaying deletion of resource(s) matching "vpc" because [instance subnet] still exist`
+		delaySubnet = `Delaying deletion of resource(s) matching "subnet" because [instance] still exist`
+	)
+
+	seq := []v1beta1.SequencingRule{{Sequence: []resource.Name{"vpc", "subnet", "instance"}}}
+
+	type want struct {
+		desired []string
+		results []string
+	}
+
+	cases := map[string]struct {
+		reason   string
+		xr       string
+		rules    []v1beta1.SequencingRule
+		observed map[string]string
+		desired  []string
+		mode     v1beta1.DeletionMode
+		want     want
+	}{
+		"AnnotationOptsIn": {
+			reason:   "The XR annotation switches a Usage input to Pipeline deletion",
+			xr:       xrAnnotated(xrDeleting, "Pipeline"),
+			mode:     v1beta1.DeletionModeUsage,
+			rules:    seq,
+			observed: map[string]string{"vpc": mr, "subnet": mr, "instance": mr},
+			desired:  []string{"vpc", "subnet", "instance"},
+			want:     want{desired: []string{"subnet", "vpc"}, results: []string{delayVPC, delaySubnet}},
+		},
+		"AnnotationOptsOut": {
+			reason:   "The XR annotation switches a Pipeline input back to Usages",
+			xr:       xrAnnotated(xrPipeline, "Usage"),
+			rules:    seq,
+			observed: map[string]string{"vpc": mr, "subnet": mr, "instance": mr},
+			desired:  []string{"vpc", "subnet", "instance"},
+			want: want{desired: []string{
+				"instance", "instance-subnet-usage", "subnet", "subnet-vpc-usage", "vpc",
+			}},
+		},
+		"InvalidAnnotationIgnored": {
+			reason:   "An invalid annotation value adds a warning and the input's mode applies",
+			xr:       xrAnnotated(xrDeleting, "Foreground"),
+			rules:    seq,
+			observed: map[string]string{"vpc": mr},
+			desired:  []string{"vpc"},
+			want: want{results: []string{
+				`ignoring annotation sequencer.fn.crossplane.io/deletion-mode: "Foreground" isn't Usage or Pipeline, using deletionMode Pipeline`,
+			}},
+		},
+		"DeleteLastStepFirst": {
+			reason:   "Only the last step of the sequence is released, earlier steps wait for the later ones",
+			xr:       xrDeleting,
+			rules:    seq,
+			observed: map[string]string{"vpc": mr, "subnet": mr, "instance": mr},
+			desired:  []string{"vpc", "subnet", "instance"},
+			want:     want{desired: []string{"subnet", "vpc"}, results: []string{delayVPC, delaySubnet}},
+		},
+		"StillDeletingBlocks": {
+			reason:   "A resource Crossplane is still deleting keeps blocking the steps before it",
+			xr:       xrDeleting,
+			rules:    seq,
+			observed: map[string]string{"vpc": mr, "subnet": mr, "instance": mrDeleting},
+			desired:  []string{"vpc", "subnet"},
+			want:     want{desired: []string{"subnet", "vpc"}, results: []string{delayVPC, delaySubnet}},
+		},
+		"ReleaseNextStepWhenGone": {
+			reason:   "Once the last step is gone the previous one is released",
+			xr:       xrDeleting,
+			rules:    seq,
+			observed: map[string]string{"vpc": mr, "subnet": mr},
+			desired:  []string{"vpc", "subnet", "instance"},
+			want: want{desired: []string{"vpc"}, results: []string{
+				`Delaying deletion of resource(s) matching "vpc" because [subnet] still exist`,
+			}},
+		},
+		"EmptyWhenOnlyFirstLeft": {
+			reason:   "The first step is released when nothing after it exists, emptying the desired state",
+			xr:       xrDeleting,
+			rules:    seq,
+			observed: map[string]string{"vpc": mr},
+			desired:  []string{"vpc"},
+			want:     want{},
+		},
+		"UnsequencedAndUnobservedDropped": {
+			reason:   "Resources outside any sequence, or never created, are removed right away",
+			xr:       xrDeleting,
+			rules:    seq,
+			observed: map[string]string{"vpc": mr, "subnet": mr, "other": mr},
+			desired:  []string{"vpc", "subnet", "other", "instance"},
+			want: want{desired: []string{"vpc"}, results: []string{
+				`Delaying deletion of resource(s) matching "vpc" because [subnet] still exist`,
+			}},
+		},
+		"CreateOnlyIgnored": {
+			reason:   "CreateOnly rules don't order deletion",
+			xr:       xrDeleting,
+			rules:    []v1beta1.SequencingRule{{CreateOnly: true, Sequence: []resource.Name{"vpc", "subnet"}}},
+			observed: map[string]string{"vpc": mr, "subnet": mr},
+			desired:  []string{"vpc", "subnet"},
+			want:     want{},
+		},
+		"LeftoverUsagesDontBlock": {
+			reason:   "Usages left over from the Usage mode don't count as a later step",
+			xr:       xrDeleting,
+			rules:    []v1beta1.SequencingRule{{Sequence: []resource.Name{"vpc", "subnet.*"}}},
+			observed: map[string]string{"vpc": mr, "subnet-vpc-usage": usage},
+			desired:  []string{"vpc"},
+			want:     want{},
+		},
+		"LiveXRNoUsages": {
+			reason:   "A live XR keeps its desired state and gets no Usages",
+			xr:       xrPipeline,
+			rules:    seq,
+			observed: map[string]string{"vpc": mr, "subnet": mr, "instance": mr},
+			desired:  []string{"vpc", "subnet", "instance"},
+			want:     want{desired: []string{"instance", "subnet", "vpc"}},
+		},
+		"FallbackToUsages": {
+			reason:   "Without the Pipeline policy recorded on the XR the function warns and generates Usages",
+			xr:       xrNoPolicy,
+			rules:    seq,
+			observed: map[string]string{"vpc": mr, "subnet": mr},
+			desired:  []string{"vpc", "subnet"},
+			want: want{desired: []string{"subnet", "subnet-vpc-usage", "vpc"}, results: []string{
+				`deletion mode is Pipeline but the composite resource recorded deletion policy "", falling back to Usages. ` +
+					`Pipeline deletion needs Crossplane with --enable-function-controlled-deletion and a Composition with deletionPolicy: Pipeline`,
+			}},
+		},
+	}
+
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			mode := tc.mode
+			if mode == "" {
+				mode = v1beta1.DeletionModePipeline
+			}
+			req := pipelineDeletionRequest(tc.xr, mode, tc.rules, tc.observed, tc.desired)
+			rsp, err := (&Function{log: logging.NewNopLogger()}).RunFunction(context.Background(), req)
+			if err != nil {
+				t.Fatalf("%s\nRunFunction(...): unexpected error: %v", tc.reason, err)
+			}
+
+			var got want
+			for k := range rsp.GetDesired().GetResources() {
+				got.desired = append(got.desired, k)
+			}
+			for _, r := range rsp.GetResults() {
+				got.results = append(got.results, r.GetMessage())
+			}
+
+			if diff := cmp.Diff(tc.want, got, cmp.AllowUnexported(want{}), cmpopts.EquateEmpty(),
+				cmpopts.SortSlices(func(a, b string) bool { return a < b })); diff != "" {
+				t.Errorf("%s\nRunFunction(...): -want, +got:\n%s", tc.reason, diff)
+			}
+		})
+	}
+}
+
+// xrAnnotated adds the deletion mode annotation to an XR's JSON.
+func xrAnnotated(xr, mode string) string {
+	return strings.Replace(xr, `"metadata":{`, `"metadata":{"annotations":{"`+DeletionModeAnnotation+`":"`+mode+`"},`, 1)
+}
+
+func pipelineDeletionRequest(xr string, mode v1beta1.DeletionMode, rules []v1beta1.SequencingRule, observed map[string]string, desired []string) *v1.RunFunctionRequest {
+	mr := `{"apiVersion":"example.org/v1","kind":"MR","metadata":{"name":"cool-mr"}}`
+	req := &v1.RunFunctionRequest{
+		Input: resource.MustStructObject(&v1beta1.Input{
+			EnableDeletionSequencing: true,
+			DeletionMode:             mode,
+			Rules:                    rules,
+		}),
+		Observed: &v1.State{Composite: &v1.Resource{Resource: resource.MustStructJSON(xr)}, Resources: map[string]*v1.Resource{}},
+		Desired:  &v1.State{Composite: &v1.Resource{Resource: resource.MustStructJSON(xr)}, Resources: map[string]*v1.Resource{}},
+	}
+	for k, v := range observed {
+		req.Observed.Resources[k] = &v1.Resource{Resource: resource.MustStructJSON(v)}
+	}
+	for _, k := range desired {
+		req.Desired.Resources[k] = &v1.Resource{Resource: resource.MustStructJSON(mr), Ready: v1.Ready_READY_TRUE}
+	}
+	return req
 }

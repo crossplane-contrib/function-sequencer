@@ -35,6 +35,19 @@ spec:
               Function response caching is an alpha feature in Crossplane and can
               change in future releases.
             type: string
+          deletionMode:
+            default: Usage
+            description: |-
+              DeletionMode selects how deletion order is enforced when enableDeletionSequencing is true.
+              Usage (the default) composes Usage/ClusterUsage resources.
+              Pipeline relies on Crossplane's function-controlled deletion instead: it needs Crossplane running with
+              --enable-function-controlled-deletion and a Composition with deletionPolicy: Pipeline.
+              The function checks the deletion policy the composite resource recorded in status.crossplane.deletionPolicy,
+              and falls back to Usage, with a warning, when it isn't Pipeline.
+            enum:
+            - Usage
+            - Pipeline
+            type: string
           enableDeletionSequencing:
             description: |-
               EnableDeletionSequencing controls the automatic creation of Usage/ClusterUsage resources from the dependency tree

@@ -53,6 +53,20 @@ const (
 	UsageV2 UsageVersion = "v2"
 )
 
+// DeletionMode defines how the function enforces deletion order.
+type DeletionMode string
+
+const (
+	// DeletionModeUsage generates Usage/ClusterUsage resources that block the deletion of a resource
+	// while the next one in its sequence exists.
+	DeletionModeUsage DeletionMode = "Usage"
+
+	// DeletionModePipeline generates no Usages. While the composite resource is being deleted,
+	// the function removes resources from the desired state in the reverse order of their sequence,
+	// waiting for each step to be gone before releasing the previous one.
+	DeletionModePipeline DeletionMode = "Pipeline"
+)
+
 // Input can be used to provide input to this Function.
 // +kubebuilder:object:root=true
 // +kubebuilder:storageversion
@@ -78,6 +92,16 @@ type Input struct {
 	// UsageVersion specifies the version of Usage/ClusterUsage resource to be created.
 	// +kubebuilder:object:default="v2"
 	UsageVersion UsageVersion `json:"usageVersion,omitempty"`
+	// DeletionMode selects how deletion order is enforced when enableDeletionSequencing is true.
+	// Usage (the default) composes Usage/ClusterUsage resources.
+	// Pipeline relies on Crossplane's function-controlled deletion instead: it needs Crossplane running with
+	// --enable-function-controlled-deletion and a Composition with deletionPolicy: Pipeline.
+	// The function checks the deletion policy the composite resource recorded in status.crossplane.deletionPolicy,
+	// and falls back to Usage, with a warning, when it isn't Pipeline.
+	// +optional
+	// +kubebuilder:validation:Enum=Usage;Pipeline
+	// +kubebuilder:default:="Usage"
+	DeletionMode DeletionMode `json:"deletionMode,omitempty"`
 
 	// ResetCompositeReadiness sets the composite ready state to false if desired resources are removed from the request.
 	// +kubebuilder:object:default=false
